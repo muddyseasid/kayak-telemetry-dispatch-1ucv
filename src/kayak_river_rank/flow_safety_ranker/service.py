@@ -7,6 +7,7 @@ import threading
 from typing import Any, Iterable, Sequence
 
 from .contracts import (
+    MISSING_KEY_FIELDS,
     BatchRankRequestItem,
     FlowSafetyScore,
     PolicyRankWeights,
@@ -97,6 +98,7 @@ class FlowSafetyRankerService:
         paddler_skill_level: int,
         preferred_discharge_cms: float,
         weights: PolicyRankWeights,
+        l2_z_override: float | None = None,
     ) -> tuple[float, float, float, float]:
         """Compute deterministic per-reach logits from frozen normalized features."""
         discharge = float(self._field(reach, "discharge_cms", 60.0))
@@ -104,7 +106,11 @@ class FlowSafetyRankerService:
         clarity = float(self._field(reach, "line_clarity_score", 0.75))
         rescue = float(self._field(reach, "rescue_access_score", 0.75))
         grade_level = int(self._field(reach, "grade_level", 3))
-        l2_z = float(self._field(normalized, "l2_z_norm", 0.0))
+        l2_z = (
+            float(l2_z_override)
+            if l2_z_override is not None
+            else float(self._field(normalized, "l2_z_norm", 0.0))
+        )
 
         rel_flow_err = abs(discharge - opt_discharge) / opt_discharge
         pref_err = abs(discharge - max(1.0, float(preferred_discharge_cms))) / max(
@@ -135,6 +141,12 @@ class FlowSafetyRankerService:
             - (1.2 if skill_gap < 0 else 0.0)
         )
         return (prime_logit, steady_logit, caution_logit)
+
+    @staticmethod
+    def _missing_key_fields(reach: Any) -> tuple[str, ...]:
+        """Extract key hydrology fields that fell back to fixed fill values for this reach."""
+        raw = FlowSafetyRankerService._field(reach, "missing_fields", ()) or ()
+        return tuple(sorted(f for f in raw if f in MISSING_KEY_FIELDS))
 
     def score_single(
         self,
@@ -168,6 +180,16 @@ class FlowSafetyRankerService:
         l2_z = float(self._field(normalized, "l2_z_norm", 0.0))
         discharge = float(self._field(reach, "discharge_cms", 60.0))
         opt_discharge = float(self._field(reach, "optimal_discharge_cms", 60.0))
+
+        # Missing key hydrology fields must not masquerade as measurements: they
+        # inflate the z-norm used by the OOD gates and subtract a score penalty.
+        rules = weights.missing_rules
+        missing_fields = self._missing_key_fields(reach)
+        counted = tuple(f for f in missing_fields if rules.field_counts_against(f))
+        missing_penalty = sum(rules.penalty_for(f) for f in counted)
+        zscore_inflation = rules.missing_zscore_inflation * len(counted)
+        effective_l2_z = l2_z + zscore_inflation
+
         cache_key = (
             weights.config_hash,
             weights.cache_epoch,
@@ -177,6 +199,7 @@ class FlowSafetyRankerService:
             round(discharge, 6),
             round(opt_discharge, 6),
             round(l2_z, 8),
+            missing_fields,
         )
 
         with self._lock:
@@ -200,18 +223,27 @@ class FlowSafetyRankerService:
                     policy_hash=cached.policy_hash,
                     cache_epoch=cached.cache_epoch,
                     cache_hit=True,
+                    missing_fields=cached.missing_fields,
+                    missing_penalty=cached.missing_penalty,
+                    zscore_inflation=cached.zscore_inflation,
+                    effective_l2_z=cached.effective_l2_z,
                 )
             self._misses += 1
 
         logits = self._build_reach_logits(
-            reach, normalized, paddler_skill_level, preferred_discharge_cms, weights
+            reach,
+            normalized,
+            paddler_skill_level,
+            preferred_discharge_cms,
+            weights,
+            l2_z_override=effective_l2_z,
         )
         probs = shifted_softmax(logits, temperature=weights.temperature)
         free_energy = compute_helmholtz_free_energy(logits, temperature=weights.temperature)
 
         is_ood = False
         ood_reason = "IN_DISTRIBUTION"
-        if l2_z > weights.max_zscore_norm:
+        if effective_l2_z > weights.max_zscore_norm:
             is_ood = True
             ood_reason = "OOD_HYDROLOGY_Z_NORM_EXCEEDED"
         elif free_energy > weights.ood_energy_threshold:
@@ -220,6 +252,7 @@ class FlowSafetyRankerService:
 
         # Composite scalar score combining prime/steady probability mass and negative energy
         safety_score = (0.72 * probs[0] + 0.28 * probs[1]) * 100.0 - max(0.0, free_energy + 4.0) * 2.5
+        safety_score -= missing_penalty
         if is_ood:
             safety_score = min(safety_score, -1.0)
 
@@ -236,6 +269,10 @@ class FlowSafetyRankerService:
             policy_hash=weights.config_hash,
             cache_epoch=weights.cache_epoch,
             cache_hit=False,
+            missing_fields=missing_fields,
+            missing_penalty=missing_penalty,
+            zscore_inflation=zscore_inflation,
+            effective_l2_z=effective_l2_z,
         )
 
         with self._lock:

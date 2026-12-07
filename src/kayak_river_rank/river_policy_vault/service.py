@@ -5,6 +5,7 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping
 
+from kayak_river_rank.flow_safety_ranker.contracts import MISSING_FIELD_MODES
 from kayak_river_rank.flow_safety_ranker.service import FlowSafetyRankerService
 from kayak_river_rank.kayak_rank_journal.service import KayakRankJournalService
 from kayak_river_rank.spillway_win_rerank.service import SpillwayWindowRerankService
@@ -73,7 +74,42 @@ def validate_policy_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
         raise PolicyValidationError("grade_weights total must be positive")
     cleaned["grade_weights"] = normalized_weights
 
+    cleaned["missing_data_rules"] = _validate_missing_data_rules(
+        cleaned.get("missing_data_rules")
+    )
+
     return cleaned
+
+
+def _validate_missing_data_rules(raw_rules: Any) -> dict[str, Any]:
+    """Validate and normalize the versioned missing-measurement rule section."""
+    if raw_rules is None:
+        raw_rules = {}
+    if not isinstance(raw_rules, Mapping):
+        raise PolicyValidationError("missing_data_rules must be a mapping")
+    rules = dict(raw_rules)
+
+    for mode_key in ("drop_missing_mode", "velocity_missing_mode"):
+        mode = str(rules.get(mode_key, "penalize"))
+        if mode not in MISSING_FIELD_MODES:
+            raise PolicyValidationError(
+                f"{mode_key} must be one of {sorted(MISSING_FIELD_MODES)}"
+            )
+        rules[mode_key] = mode
+
+    for penalty_key in ("drop_missing_score_penalty", "velocity_missing_score_penalty"):
+        penalty = float(rules.get(penalty_key, 12.0 if "drop" in penalty_key else 18.0))
+        if penalty < 0.0 or penalty > 200.0:
+            raise PolicyValidationError(f"{penalty_key} must lie within [0, 200]")
+        rules[penalty_key] = penalty
+
+    inflation = float(rules.get("missing_zscore_inflation", 0.6))
+    if inflation < 0.0 or inflation > 5.0:
+        raise PolicyValidationError("missing_zscore_inflation must lie within [0, 5]")
+    rules["missing_zscore_inflation"] = inflation
+
+    rules["velocity_missing_never_first"] = bool(rules.get("velocity_missing_never_first", True))
+    return rules
 
 
 class RiverPolicyVaultService:
@@ -160,7 +196,7 @@ class RiverPolicyVaultService:
         current = self.get_active_policy()
         merged = dict(current.payload)
         for key, value in updates.items():
-            if key in {"grade_weights", "grade_min_floors", "logit_weights"} and isinstance(
+            if key in {"grade_weights", "grade_min_floors", "logit_weights", "missing_data_rules"} and isinstance(
                 value, Mapping
             ):
                 nested = dict(merged.get(key) or {})

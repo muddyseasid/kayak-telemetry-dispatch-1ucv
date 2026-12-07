@@ -85,6 +85,9 @@ class PreparedReachCandidate:
     skill_gap: int
     sentinel_fallback_count: int
     notices: tuple[CleaningNotice, ...] = field(default_factory=tuple)
+    # Names of hydrology fields that arrived missing/sentinel and were filled
+    # with fixed fallback values (i.e. unmeasured, not real observations).
+    missing_fields: tuple[str, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)

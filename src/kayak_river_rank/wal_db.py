@@ -122,6 +122,19 @@ class RiverRankWalDB:
                 );
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dispatch_batch_results (
+                    request_id TEXT NOT NULL,
+                    request_fingerprint TEXT NOT NULL,
+                    policy_version INTEGER NOT NULL,
+                    config_hash TEXT NOT NULL,
+                    response_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (request_id, request_fingerprint)
+                );
+                """
+            )
             row = conn.execute(
                 "SELECT meta_value FROM runtime_meta WHERE meta_key = 'cache_epoch';"
             ).fetchone()
@@ -459,6 +472,73 @@ class RiverRankWalDB:
                 "prev_hash": prev_hash,
                 "entry_hash": entry_hash,
                 "created_at": created_at,
+            }
+
+    def get_dispatch_batch(self, request_id: str, request_fingerprint: str) -> dict[str, Any] | None:
+        """Fetch the persisted dispatch response for an identical batch, if any."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT request_id, request_fingerprint, policy_version, config_hash, response_json, created_at "
+                    "FROM dispatch_batch_results WHERE request_id = ? AND request_fingerprint = ?;",
+                    (str(request_id), str(request_fingerprint)),
+                ).fetchone()
+                if row is None:
+                    return None
+                return {
+                    "request_id": str(row["request_id"]),
+                    "request_fingerprint": str(row["request_fingerprint"]),
+                    "policy_version": int(row["policy_version"]),
+                    "config_hash": str(row["config_hash"]),
+                    "response": json.loads(row["response_json"]),
+                    "created_at": str(row["created_at"]),
+                }
+            finally:
+                conn.close()
+
+    def store_dispatch_batch(
+        self,
+        request_id: str,
+        request_fingerprint: str,
+        policy_version: int,
+        config_hash: str,
+        response: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Persist a dispatch response first-writer-wins and return the stored row.
+
+        Retries of the same batch (identical request_id + fingerprint) always read
+        back the originally persisted response, even if a policy version changed
+        in between or a concurrent writer raced this insert.
+        """
+        with self.immediate_tx() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO dispatch_batch_results
+                (request_id, request_fingerprint, policy_version, config_hash, response_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    str(request_id),
+                    str(request_fingerprint),
+                    int(policy_version),
+                    str(config_hash),
+                    json.dumps(response, sort_keys=True, ensure_ascii=False, default=str),
+                    utc_now_iso(),
+                ),
+            )
+            row = conn.execute(
+                "SELECT request_id, request_fingerprint, policy_version, config_hash, response_json, created_at "
+                "FROM dispatch_batch_results WHERE request_id = ? AND request_fingerprint = ?;",
+                (str(request_id), str(request_fingerprint)),
+            ).fetchone()
+            return {
+                "request_id": str(row["request_id"]),
+                "request_fingerprint": str(row["request_fingerprint"]),
+                "policy_version": int(row["policy_version"]),
+                "config_hash": str(row["config_hash"]),
+                "response": json.loads(row["response_json"]),
+                "created_at": str(row["created_at"]),
             }
 
     def fetch_journal_entries(self) -> list[dict[str, Any]]:

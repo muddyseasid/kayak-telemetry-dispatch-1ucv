@@ -278,6 +278,21 @@ class PaddlerContextPrepService:
             reach_id, "travel_lag_minutes", raw_reach.get("travel_lag_minutes"), 15.0, 0.0, 720.0, notices
         )
         sentinel_count = sum(int(flag) for flag in (s1, s2, s3, s4, s5, s6, s7, s8, s9))
+        missing_fields = tuple(
+            name
+            for name, flag in (
+                ("drop_m_per_km", s1),
+                ("flow_velocity_mps", s2),
+                ("discharge_cms", s3),
+                ("optimal_discharge_cms", s4),
+                ("water_temp_c", s5),
+                ("eddy_density", s6),
+                ("line_clarity_score", s7),
+                ("rescue_access_score", s8),
+                ("travel_lag_minutes", s9),
+            )
+            if flag
+        )
 
         skill_gap = level - paddler_skill_level
         skill_compatible = skill_gap <= self.allow_step_up
@@ -319,6 +334,7 @@ class PaddlerContextPrepService:
             skill_gap=skill_gap,
             sentinel_fallback_count=sentinel_count,
             notices=tuple(notices),
+            missing_fields=missing_fields,
         )
 
     def prepare_batch(

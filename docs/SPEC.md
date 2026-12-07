@@ -29,12 +29,39 @@
 | `gauge_observed_at` | `str` | 水文站观测时间（UTC 或带偏移 ISO-8601） |
 | `travel_lag_minutes` | `int` | 上游水库泄洪波到达本河段的传播滞后分钟数 |
 | `spillway_windows` | `tuple[dict, ...]` | 上游泄洪时段列表，含 `window_id`、`release_start`、`release_end`、`peak_discharge_cms` |
+| `missing_fields` | `tuple[str, ...]` | 缺测字段名列表：原始值为缺失/哨兵并被固定回退值填充的字段（缺测不等于实测，下游判定必须感知） |
+
+### 1.3 缺测数据规则（`missing_data_rules`，随策略版本生效）
+
+策略负载中的 `missing_data_rules` 段决定缺测河段如何参与异常判定与推荐，随 `policy_editions` 版本化，发布/回滚后新批次立即采用当时生效的版本：
+
+| 字段 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `drop_missing_mode` | `str` | `"penalize"` | 缺落差处理模式：`penalize`（保留但罚分+可疑度膨胀）/ `exclude`（剔除）/ `score_as_is`（旧行为，按实测打分） |
+| `drop_missing_score_penalty` | `float` | `12.0` | 缺落差安全分罚分，区间 `[0, 200]` |
+| `velocity_missing_mode` | `str` | `"penalize"` | 缺流速处理模式，取值同上 |
+| `velocity_missing_score_penalty` | `float` | `18.0` | 缺流速安全分罚分，区间 `[0, 200]` |
+| `missing_zscore_inflation` | `float` | `0.6` | 每个缺测关键字段对 OOD 判定用 z 范数的膨胀量，区间 `[0, 5]` |
+| `velocity_missing_never_first` | `bool` | `true` | 硬性约束：缺流速河段不得排在首位（末位交换护栏） |
+
+### 1.4 排单批次重放（同批重试一致性）
+
+`POST /api/rank/dispatch` 以 `(request_id, 请求+河段+ flags 的 SHA-256 指纹)` 标识一个批次。首次排单结果持久化于 `dispatch_batch_results` 表；指纹完全相同的重试（即使中途策略换版/回滚/服务重启）原样返回首次排单并标记 `replayed: true`，不重复写台账。`request_id` 或请求内容有任何变化即视为新批次，按当时生效的策略版本重新判定。响应新增字段：`missing_data_rules`（生效规则快照）、`missing_excluded_ids`、`missing_exclusions`、`first_rank_guard`、`batch_fingerprint`、`replayed`，且 `selected[*].credibility` 写明河段可信度：
+
+| `credibility` 字段 | 说明 |
+|---|---|
+| `level` | `measured`（关键项全实测）/ `degraded`（仅缺落差）/ `low`（缺流速） |
+| `missing_fields` | 缺测的关键水文字段 |
+| `score_penalty` | 实际施加的安全分罚分 |
+| `zscore_inflation` | 实际施加的 OOD z 范数膨胀 |
+| `notes` | 决策原因码（见第 2 节缺测类） |
 
 ## 2. 状态码与决策原因码
 
 - **数据清洗**：`SENTINEL_REPLACED`、`OUT_OF_RANGE_CLAMPED`、`INVALID_SKILL_TIER`、`SKILL_REJECTED`
 - **Welford 标准化**：`OK`、`ZERO_VARIANCE_CLAMPED`、`INSUFFICIENT_SAMPLES`、`EMPTY_SAMPLES`
 - **安全评分与 OOD**：`IN_DISTRIBUTION`、`OOD_FREE_ENERGY_EXCEEDED`、`OOD_HYDROLOGY_Z_NORM_EXCEEDED`、`MASKED_PADDING_SLOT`
+- **缺测可信度**：`MISSING_DROP_DEGRADED`、`MISSING_VELOCITY_DEGRADED`、`MISSING_DROP_EXCLUDED`、`MISSING_VELOCITY_EXCLUDED`、`MISSING_VELOCITY_NOT_FIRST`、`MISSING_VELOCITY_FIRST_UNAVOIDABLE`
 - **泄水窗口**：`NAVIGABLE_CLEAR`、`SPILLWAY_DANGER_WINDOW`、`GAUGE_OBSERVATION_STALE`、`FUTURE_GAUGE_TIMESTAMP`、`MISSING_OR_INVALID_GAUGE_TS`、`INVALID_SPILLWAY_WINDOW`
 - **打散选排**：`DIVERSE_QUOTA_PICK`、`STREAK_RELAXED`、`QUOTA_SPILLOVER`
 - **离线评测**：`EVAL_OK`、`EMPTY_PREDICTIONS`、`NO_RELEVANT_GT`、`EMPTY_BOTH`

@@ -30,6 +30,19 @@
 
 系统通过 `wal_db.py` 配置 SQLite `PRAGMA journal_mode=WAL` 与 `busy_timeout=5000`。策略发布与回滚均在 `BEGIN IMMEDIATE` 写锁事务内比对 `expected_version` 与当前激活版本号，若并发客户端提交过期版本则回滚事务并返回冲突错误。提交成功后版本号单调递增并生成新的规范 `config_hash` 与 `cache_epoch`，`river_policy_vault` 随即同步调用 `flow_safety_ranker`、`spillway_win_rerank` 与 `kayak_rank_journal` 的缓存失效方法，记录广播回执并清理旧策略下的缓存条目。
 
+### 4.1 缺测感知与河段可信度
+
+`paddler_ctx_prep` 在保留固定回退值填充（数值连续性）的同时，把每个被哨兵替换的字段名记入 `PreparedReachCandidate.missing_fields`，缺测不再被当作实测。策略负载中的 `missing_data_rules` 段（随策略版本化、参与 `config_hash` 与缓存失效广播）决定缺测如何影响判定：
+
+- **异常判定**：`flow_safety_ranker` 对每个缺测关键字段（落差/流速）按 `missing_zscore_inflation` 膨胀 OOD 判定使用的 z 范数（同时进入 logits 的 `z_penalty` 与自由能门限），并按字段施加 `*_score_penalty` 罚分；缺测河段因此可能被判 OOD 或在排序中下沉，缓存键纳入缺测字段以保持单条/拼批一致。
+- **推荐去向**：仅缺落差默认 `penalize`——不全部剔除（保留可选河段），也不照常打分（罚分+膨胀避免掩盖异常），由系统按版本化规则决定哪些仍可推荐；`exclude` 模式则在评分前剔除并记入 `missing_excluded_ids`；`score_as_is` 恢复旧行为。
+- **缺流速不居首**：打散完成后若首位河段缺流速，与列表中首个实测河段确定性地交换位次（`first_rank_guard`），并在该河段可信度中追加 `MISSING_VELOCITY_NOT_FIRST`；极端情况下全列表均缺流速时保留原序并标记 `MISSING_VELOCITY_FIRST_UNAVOIDABLE`。
+- **可信度透明**：排单 `selected[*].credibility` 写明 `level`（`measured`/`degraded`/`low`）、缺测字段、实际罚分与 z 膨胀量及原因码，台账 `metrics` 同步记录缺测剔除与降级名单。
+
+### 4.2 排单批次重放存储
+
+`dispatch_batch_results` 表以 `(request_id, request_fingerprint)` 为主键持久化首次排单完整响应，指纹覆盖请求体、候选河段与调度 flags 的规范 SHA-256。排单入口先查重放表：命中即原样返回（`replayed: true`），不重新评分、不重复写台账，保证换版/回滚/重启后同批重试与原排单严格一致；未命中才按当时生效的策略版本计算，并以 `INSERT OR IGNORE` 首写者胜出落库，并发下同批请求也只会有一个权威结果。新批次（新 `request_id` 或任何输入变化）不命中重放，自然采用当时生效的缺测规则版本。
+
 ## 5. 可观测性与测试验证策略
 
 HTTP 服务暴露 `/healthz`（返回当前激活策略版本、`config_hash`、`cache_epoch` 及各模块缓存命中与失效计数）与 `/routes` 清单。每个业务子包均配备独立 `unittest` 测试文件（单模块不少于 6 条测试），另设端到端集成测试验证正常排单、脏数据退化、并发版本冲突、级联缓存失效、原子导出与离线评测全流程。

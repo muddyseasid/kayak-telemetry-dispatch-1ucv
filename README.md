@@ -6,9 +6,11 @@
 
 ## 核心能力
 
-- **划手请求与水文清洗 (`paddler_ctx_prep`)**：规范化急流等级（`Class II`–`Class V` / `III+` / `class 4`），保留河段/水文站前导零字符串编号，拦截哨兵值（`-999`、`N/A`、`null`、`NaN`）并按划手等级过滤超限河段。
+- **划手请求与水文清洗 (`paddler_ctx_prep`)**：规范化急流等级（`Class II`–`Class V` / `III+` / `class 4`），保留河段/水文站前导零字符串编号，拦截哨兵值（`-999`、`N/A`、`null`、`NaN`）并按划手等级过滤超限河段；被回退填充的字段记入 `missing_fields`，缺测不再冒充实测。
 - **单趟 Welford 水文标准化 (`rapid_welford_norm`)**：在线单趟计算落差、流速、流量、水温与回水潭密度的均值与方差，支持 Chan 并行归并，使用 `eps` 防零方差除零并提供冻结基准快照。
-- **水文安全精排与异常水情拒识 (`flow_safety_ranker`)**：基于平移 LogSumExp 与温度缩放 Softmax 稳定计算 `±500` 量级 logits，结合 Helmholtz 自由能拦截极端暴涨/异常水情（OOD），通过冻结参考统计量与 `valid_mask` 掩码隔离实现单条与拼批严格一致的评分。
+- **水文安全精排与异常水情拒识 (`flow_safety_ranker`)**：基于平移 LogSumExp 与温度缩放 Softmax 稳定计算 `±500` 量级 logits，结合 Helmholtz 自由能拦截极端暴涨/异常水情（OOD），通过冻结参考统计量与 `valid_mask` 掩码隔离实现单条与拼批严格一致的评分；缺测关键字段按策略版本化规则膨胀 OOD z 范数并罚分。
+- **缺测可信度与版本化缺测规则**：`missing_data_rules` 随策略发布/回滚生效，仅缺落差默认罚分保留（不全部剔除、不照常打分），缺流速河段不得排在首位，排单逐河段写明 `credibility`。
+- **同批重试重放一致性**：排单结果按 `(request_id, 输入指纹)` 持久化，换版/回滚/重启后同批重试原样返回首次排单，新批次采用当时生效的规则版本。
 - **急流等级配额与滑动窗口打散 (`grade_div_mixer`)**：采用 `Decimal` 最大余额法严格守恒分配各急流等级名额，并结合滑动窗口约束避免同等级河段连屏出现。
 - **泄水危险半开窗重排 (`spillway_win_rerank`)**：将多时区时间戳统一归一化至 UTC，考虑洪水波传播滞后后按严格左闭右开 `[release_start, release_end)` 剔除泄洪危险河段，并对水文站观测时效施加指数衰减加权。
 - **策略版本库与级联缓存失效 (`river_policy_vault`)**：基于 SQLite WAL `BEGIN IMMEDIATE` 事务执行策略发布与回滚，发现版本冲突抛出 `409 Conflict`，并在变更后广播新 `config_hash` 同步失效下游三模块缓存。
